@@ -1,482 +1,869 @@
+import {
+  createClient
+} from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 
+/* KONFIGURASI SUPABASE */
 const SUPABASE_URL = "https://drohbcaoohuqlyjppumg.supabase.co";
-const SUPABASE_KEY = "sb_publishable_U8LnGGpo67FduaV_NyDyGg_V04cshe7";
-
-const db = window.supabase.createClient(
-  SUPABASE_URL,
-  SUPABASE_KEY
-);
+const SUPABASE_ANON_KEY = "sb_publishable_U8LnGGpo67FduaV_NyDyGg_V04cshe7";
 
 const $ = id => document.getElementById(id);
 
-let currentUser = null;
-let myProfile = null;
-let currentRoom = "public";
-let currentDM = null;
-let messageChannel = null;
-let profileChannel = null;
+const configured =
+  !SUPABASE_URL.startsWith("ISI_") &&
+  !SUPABASE_ANON_KEY.startsWith("ISI_");
+
+const db = configured
+  ? createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+  : null;
+
+let user = null;
+let profile = null;
+let mode = "login";
+let activePeer = null;
+let channel = null;
 let banTimer = null;
-let loadingMessages = false;
+let refreshTimer = null;
+let starting = false;
 
-function notify(message) {
-  const box = $("notice");
+const emojis = [
+  "😀", "😂", "🥹", "😍", "👍", "❤️",
+  "🔥", "🎉", "🙏", "✨", "😎", "🤝",
+  "😭", "😁", "🤣", "🥳", "💯", "👀",
+  "💀", "🌸", "🗿", "💜", "🫶", "😴",
+  "🤔", "😅", "😇"
+];
 
-  box.textContent = message;
-  box.classList.remove("hidden");
+/* NOTIFIKASI DALAM WEBSITE */
+function toast(message) {
+  const el = $("toast");
+
+  if (!el) return;
+
+  el.textContent = message;
+  el.classList.add("show");
 
   setTimeout(() => {
-    box.classList.add("hidden");
-  }, 3500);
+    el.classList.remove("show");
+  }, 2600);
 }
 
-function escapeHTML(value) {
-  return String(value ?? "").replace(/[&<>"']/g, char => ({
+/* PENGAMAN TEKS */
+function esc(value = "") {
+  return String(value).replace(/[&<>"']/g, char => ({
     "&": "&amp;",
     "<": "&lt;",
     ">": "&gt;",
     '"': "&quot;",
-    "'": "&#039;"
+    "'": "&#39;"
   })[char]);
 }
 
-function isStaff() {
-  return ["owner", "admin", "moderator"].includes(
-    myProfile?.role
-  );
+function initials(name = "U") {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map(x => x[0] || "")
+    .join("")
+    .toUpperCase() || "U";
 }
 
-function isAdmin() {
-  return ["owner", "admin"].includes(
-    myProfile?.role
-  );
+function badge(p) {
+  return p?.is_verified
+    ? `<span class="verified v-${esc(p.verified_color || "blue")}">✓</span>`
+    : "";
 }
 
-function verifiedBadge(profile) {
-  if (!profile?.is_verified) return "";
-
-  const color = profile.verified_color || "blue";
-
-  const allowed = [
-    "blue",
-    "red",
-    "green",
-    "gold",
-    "purple",
-    "cyan"
-  ];
-
-  const safeColor = allowed.includes(color)
-    ? color
-    : "blue";
-
-  return `
-    <span class="badge ${safeColor}">
-      ✔ Verified
-    </span>
-  `;
+function roleTag(p) {
+  return `<span class="role">${esc(p?.role || "member")}</span>`;
 }
 
-function roleName(role) {
-  const names = {
-    owner: "Owner",
-    admin: "Admin",
-    moderator: "Moderator",
-    member: "Member"
-  };
-
-  return names[role] || "Member";
+function staff() {
+  return ["owner", "admin", "moderator"].includes(profile?.role);
 }
 
-async function loadProfile() {
-  const { data, error } = await db
-    .from("profiles")
-    .select("*")
-    .eq("id", currentUser.id)
-    .single();
+/* LOGIN DAN DAFTAR */
+function setMode(value) {
+  mode = value;
 
-  if (error) {
-    throw error;
-  }
-
-  myProfile = data;
-
-  if (myProfile.is_banned) {
-    showBanned(myProfile.ban_reason);
-    return false;
-  }
-
-  $("myName").textContent =
-    myProfile.display_name || "Pengguna";
-
-  $("myRole").textContent =
-    roleName(myProfile.role);
-
-  $("adminBtn").classList.toggle(
-    "hidden",
-    !isStaff()
-  );
-
-  return true;
-}
-
-function showBanned(reason) {
-  $("bannedScreen").classList.remove("hidden");
-
-  $("banReason").textContent =
-    reason || "Akun kamu telah dibanned oleh staf.";
-
-  $("composer").classList.add("hidden");
-  $("emojiRow").classList.add("hidden");
-}
-
-async function checkBanStatus() {
-  if (!currentUser) return;
-
-  const { data, error } = await db
-    .from("profiles")
-    .select("is_banned,ban_reason")
-    .eq("id", currentUser.id)
-    .single();
-
-  if (error || !data) return;
-
-  if (data.is_banned) {
-    showBanned(data.ban_reason);
-    notify("Akun kamu telah dibanned.");
-  }
-}
-
-async function loadMessages() {
-  if (loadingMessages || !currentUser) return;
-
-  loadingMessages = true;
-
-  let query = db
-    .from("messages")
-    .select(`
-      id,
-      user_id,
-      recipient_id,
-      body,
-      created_at,
-      read_at,
-      profiles!messages_user_id_fkey (
-        display_name,
-        role,
-        is_verified,
-        verified_color
-      )
-    `)
-    .order("created_at", { ascending: true })
-    .limit(150);
-
-  if (currentRoom === "public") {
-    query = query.is("recipient_id", null);
-  } else {
-    query = query
-      .not("recipient_id", "is", null)
-      .or(
-        `and(user_id.eq.${currentUser.id}),and(recipient_id.eq.${currentUser.id})`
+  document.querySelectorAll(".tabs button")
+    .forEach(button => {
+      button.classList.toggle(
+        "active",
+        button.dataset.tab === value
       );
-  }
+    });
 
-  const { data, error } = await query;
+  $("nameField").classList.toggle(
+    "hidden",
+    value !== "signup"
+  );
 
-  loadingMessages = false;
+  $("authSubmit").textContent =
+    value === "signup" ? "Buat akun" : "Masuk";
 
-  if (error) {
-    console.error(error);
-    notify("Gagal memuat pesan: " + error.message);
+  $("authMessage").textContent = "";
+}
+
+document.querySelectorAll(".tabs button")
+  .forEach(button => {
+    button.onclick = () => setMode(button.dataset.tab);
+  });
+
+$("authForm").onsubmit = async event => {
+  event.preventDefault();
+
+  if (!configured) {
+    $("authMessage").textContent =
+      "Konfigurasi Supabase belum diisi.";
     return;
   }
 
-  let rows = data || [];
+  const email = $("email").value.trim();
+  const password = $("password").value;
 
-  if (currentRoom === "dm" && currentDM) {
-    rows = rows.filter(message => {
-      return (
-        message.user_id === currentDM ||
-        message.recipient_id === currentDM
-      );
-    });
+  $("authSubmit").disabled = true;
+  $("authMessage").textContent = "Memproses...";
+
+  try {
+    if (mode === "signup") {
+      const displayName = $("displayName").value.trim();
+
+      if (!displayName) {
+        throw new Error("Nama tampilan wajib diisi.");
+      }
+
+      const {
+        data,
+        error
+      } = await db.auth.signUp({
+        email,
+        password,
+        options: {
+          data: {
+            display_name: displayName
+          }
+        }
+      });
+
+      if (error) throw error;
+
+      if (data.session) {
+        await start(data.user);
+      } else {
+        $("authMessage").textContent =
+          "Akun dibuat. Silakan masuk.";
+      }
+
+    } else {
+      const {
+        data,
+        error
+      } = await db.auth.signInWithPassword({
+        email,
+        password
+      });
+
+      if (error) throw error;
+
+      await start(data.user);
+    }
+
+  } catch (error) {
+    $("authMessage").textContent =
+      error.message || "Login gagal.";
+
+    $("connection").textContent = "Belum masuk";
+
+  } finally {
+    $("authSubmit").disabled = false;
   }
+};
 
-  renderMessages(rows);
+/* PROFIL */
+async function loadProfile() {
+  const {
+    data,
+    error
+  } = await db
+    .from("profiles")
+    .select(`
+      id,
+      display_name,
+      bio,
+      is_verified,
+      verified_color,
+      role,
+      is_banned,
+      ban_reason
+    `)
+    .eq("id", user.id)
+    .single();
 
-  if (currentRoom === "dm") {
-    markMessagesRead(rows);
+  if (error) throw error;
+
+  profile = data;
+}
+
+/* CEK BAN */
+async function checkBan() {
+  if (!user) return;
+
+  const {
+    data,
+    error
+  } = await db
+    .from("profiles")
+    .select("is_banned, ban_reason")
+    .eq("id", user.id)
+    .single();
+
+  if (error) return;
+
+  if (data.is_banned) {
+    $("banReason").textContent =
+      data.ban_reason
+        ? `Alasan: ${data.ban_reason}`
+        : "Hubungi admin untuk informasi lebih lanjut.";
+
+    $("banScreen").classList.remove("hidden");
+    $("messageInput").disabled = true;
   }
 }
 
-function renderMessages(messages) {
-  const list = $("messageList");
+/* MEMULAI CHAT */
+async function start(account) {
+  if (starting) return;
 
-  list.innerHTML = "";
+  starting = true;
+  user = account;
 
-  messages.forEach(message => {
-    const mine = message.user_id === currentUser.id;
-    const profile = message.profiles || {};
+  try {
+    await loadProfile();
 
-    const time = new Date(
-      message.created_at
-    ).toLocaleTimeString("id-ID", {
-      hour: "2-digit",
-      minute: "2-digit"
-    });
+    if (profile.is_banned) {
+      await checkBan();
+      return;
+    }
 
-    const readStatus = mine
-      ? (
-        message.read_at
-          ? "✓✓ Dibaca"
-          : "✓ Terkirim"
-      )
-      : "";
+    $("authView").classList.add("hidden");
+    $("chatView").classList.remove("hidden");
+    $("logoutBtn").classList.remove("hidden");
 
-    const item = document.createElement("div");
+    $("sideAvatar").textContent =
+      initials(profile.display_name);
 
-    item.className =
-      "message" + (mine ? " mine" : "");
+    $("sideName").textContent =
+      profile.display_name;
 
-    item.innerHTML = `
-      <div class="message-head">
-        ${escapeHTML(profile.display_name || "Pengguna")}
-        ${verifiedBadge(profile)}
-        ${mine ? "" : ""}
-      </div>
+    $("sideRole").textContent =
+      (profile.role || "member").toUpperCase();
 
-      <div class="message-body">
-        ${escapeHTML(message.body)}
-      </div>
+    $("adminBtn").classList.toggle(
+      "hidden",
+      !staff()
+    );
 
-      <div class="message-time">
-        ${time} ${readStatus}
-      </div>
+    $("connection").textContent = "Online";
+    $("connection").classList.add("online");
+
+    await loadUsers();
+    await loadMessages();
+
+    subscribe();
+
+    clearInterval(banTimer);
+
+    banTimer = setInterval(checkBan, 5000);
+
+    clearInterval(refreshTimer);
+
+    refreshTimer = setInterval(() => {
+      if (user) loadUsers();
+    }, 30000);
+
+  } catch (error) {
+    const message =
+      error?.message || "Terjadi kesalahan.";
+
+    $("authMessage").textContent =
+      "Login berhasil, tetapi profil/chat gagal dimuat: " +
+      message;
+
+    $("connection").textContent = "Gagal memuat";
+
+    toast("Gagal membuka chat: " + message);
+
+  } finally {
+    starting = false;
+  }
+}
+
+/* LOGOUT */
+async function stop() {
+  clearInterval(banTimer);
+  clearInterval(refreshTimer);
+
+  if (channel) {
+    await db.removeChannel(channel);
+  }
+
+  channel = null;
+  user = null;
+  profile = null;
+  activePeer = null;
+
+  $("chatView").classList.add("hidden");
+  $("authView").classList.remove("hidden");
+  $("logoutBtn").classList.add("hidden");
+  $("banScreen").classList.add("hidden");
+}
+
+async function logout() {
+  await db.auth.signOut();
+  await stop();
+}
+
+$("logoutBtn").onclick = logout;
+$("banLogout").onclick = logout;
+
+/* DAFTAR PENGGUNA */
+async function loadUsers() {
+  const {
+    data,
+    error
+  } = await db
+    .from("profiles")
+    .select(`
+      id,
+      display_name,
+      is_verified,
+      verified_color,
+      role,
+      is_banned
+    `)
+    .neq("id", user.id)
+    .order("display_name");
+
+  if (error) throw error;
+
+  $("usersList").innerHTML = "";
+
+  (data || []).forEach(person => {
+    const button = document.createElement("button");
+
+    button.className =
+      "user" +
+      (activePeer === person.id ? " active" : "");
+
+    button.innerHTML = `
+      <span class="ico">
+        ${esc(initials(person.display_name))}
+      </span>
+
+      <span>
+        <b>
+          ${esc(person.display_name)}
+          ${badge(person)}
+        </b>
+
+        <small>
+          ${person.is_banned
+            ? "Dibanned"
+            : esc(person.role || "member")}
+        </small>
+      </span>
     `;
 
-    list.appendChild(item);
-  });
+    button.onclick = () => openDM(person);
 
-  list.scrollTop = list.scrollHeight;
+    $("usersList").appendChild(button);
+  });
 }
 
-async function markMessagesRead(messages) {
-  const unread = messages
+/* KONTAK MOBILE */
+const sidePanel = document.querySelector(".side");
+
+function closeMobileContacts() {
+  sidePanel?.classList.remove("mobile-open");
+  $("mobileShade")?.classList.remove("show");
+}
+
+/* DM */
+function openDM(person) {
+  activePeer = person.id;
+
+  $("publicBtn").classList.remove("active");
+
+  $("chatTitle").textContent =
+    person.display_name;
+
+  $("chatSubtitle").textContent =
+    "Percakapan pribadi · " +
+    (person.role || "member");
+
+  closeMobileContacts();
+
+  loadUsers();
+  loadMessages();
+}
+
+/* RUANG PUBLIK */
+$("publicBtn").onclick = () => {
+  activePeer = null;
+
+  $("publicBtn").classList.add("active");
+
+  $("chatTitle").textContent = "Ruang publik";
+
+  $("chatSubtitle").textContent =
+    "Obrolan umum Easy Chat";
+
+  closeMobileContacts();
+
+  loadUsers();
+  loadMessages();
+};
+
+/* AMBIL PESAN */
+async function queryMessages() {
+  const fields = `
+    id,
+    user_id,
+    recipient_id,
+    body,
+    created_at,
+    read_at,
+    profiles!messages_user_id_fkey(
+      display_name,
+      is_verified,
+      verified_color,
+      role
+    )
+  `;
+
+  if (!activePeer) {
+    return await db
+      .from("messages")
+      .select(fields)
+      .is("recipient_id", null)
+      .order("created_at", {
+        ascending: true
+      })
+      .limit(200);
+  }
+
+  const [sent, received] = await Promise.all([
+    db
+      .from("messages")
+      .select(fields)
+      .eq("user_id", user.id)
+      .eq("recipient_id", activePeer)
+      .order("created_at")
+      .limit(200),
+
+    db
+      .from("messages")
+      .select(fields)
+      .eq("user_id", activePeer)
+      .eq("recipient_id", user.id)
+      .order("created_at")
+      .limit(200)
+  ]);
+
+  if (sent.error) {
+    return {
+      data: null,
+      error: sent.error
+    };
+  }
+
+  if (received.error) {
+    return {
+      data: null,
+      error: received.error
+    };
+  }
+
+  const data = [
+    ...(sent.data || []),
+    ...(received.data || [])
+  ]
+    .sort((a, b) =>
+      new Date(a.created_at) -
+      new Date(b.created_at)
+    )
+    .slice(-200);
+
+  return {
+    data,
+    error: null
+  };
+}
+
+/* SCROLL PESAN */
+function scrollToBottom() {
+  const box = $("messages");
+
+  if (!box) return;
+
+  box.scrollTop = box.scrollHeight;
+}
+
+/* RENDER PESAN */
+async function loadMessages() {
+  if (!user) return;
+
+  const {
+    data,
+    error
+  } = await queryMessages();
+
+  if (error) {
+    $("messages").innerHTML = `
+      <div class="empty">
+        Gagal memuat pesan:
+        ${esc(error.message)}
+      </div>
+    `;
+    return;
+  }
+
+  $("messages").innerHTML = "";
+
+  if (!data?.length) {
+    $("messages").innerHTML = `
+      <div class="empty">
+        ✦<br><br>
+        Belum ada pesan. Mulai percakapan!
+      </div>
+    `;
+    return;
+  }
+
+  data.forEach(renderMessage);
+
+  scrollToBottom();
+
+  markRead(data);
+}
+
+/* TAMPILKAN SATU PESAN */
+function renderMessage(message) {
+  if ($("msg-" + message.id)) return;
+
+  const person = message.profiles || {};
+
+  const mine = message.user_id === user.id;
+
+  const article = document.createElement("article");
+
+  article.id = "msg-" + message.id;
+
+  article.className =
+    "msg" + (mine ? " mine" : "");
+
+  article.innerHTML = `
+    <div class="avatar">
+      ${esc(initials(person.display_name || "Pengguna"))}
+    </div>
+
+    <div class="msgbody">
+
+      <div class="meta">
+        <b>
+          ${esc(person.display_name || "Pengguna")}
+        </b>
+
+        ${badge(person)}
+        ${roleTag(person)}
+
+        <time>
+          ${new Date(message.created_at)
+            .toLocaleTimeString("id-ID", {
+              hour: "2-digit",
+              minute: "2-digit"
+            })}
+        </time>
+      </div>
+
+      <div class="bubble">
+        ${esc(message.body || "")}
+      </div>
+
+      ${
+        mine && activePeer
+          ? `
+            <div class="receipt" id="receipt-${message.id}">
+              ${message.read_at
+                ? "✓✓ Dibaca"
+                : "✓ Terkirim"}
+            </div>
+          `
+          : ""
+      }
+
+    </div>
+  `;
+
+  $("messages").appendChild(article);
+}
+
+/* PESAN DIBACA */
+async function markRead(rows) {
+  const ids = rows
     .filter(message =>
-      message.recipient_id === currentUser.id &&
+      message.user_id !== user.id &&
+      message.recipient_id === user.id &&
       !message.read_at
     )
     .map(message => message.id);
 
-  if (!unread.length) return;
+  if (!ids.length) return;
 
-  const { error } = await db
+  const {
+    error
+  } = await db
     .from("messages")
     .update({
       read_at: new Date().toISOString()
     })
-    .in("id", unread);
+    .in("id", ids);
 
   if (error) {
-    console.error(error);
+    console.warn("Read receipt:", error.message);
   }
 }
 
-async function sendMessage(event) {
-  event.preventDefault();
+/* NOTIFIKASI PESAN */
+function notifyIncoming(row) {
+  if (!row || row.user_id === user.id) return;
 
-  if (!currentUser || myProfile?.is_banned) {
-    showBanned(myProfile?.ban_reason);
-    return;
+  const relevant =
+    !row.recipient_id ||
+    row.recipient_id === user.id;
+
+  if (!relevant) return;
+
+  const title = row.recipient_id
+    ? "Pesan pribadi baru"
+    : "Pesan ruang publik";
+
+  const body = String(
+    row.body || "Pesan baru"
+  ).slice(0, 120);
+
+  if (document.visibilityState === "visible") {
+    toast(`${title}: ${body}`);
   }
 
-  const input = $("messageInput");
-  const body = input.value.trim();
-
-  if (!body) return;
-
-  const payload = {
-    user_id: currentUser.id,
-    body
-  };
-
-  if (currentRoom === "dm") {
-    if (!currentDM) {
-      notify("Pilih pengguna DM terlebih dahulu.");
-      return;
+  if (
+    "Notification" in window &&
+    Notification.permission === "granted" &&
+    document.visibilityState !== "visible"
+  ) {
+    try {
+      new Notification(title, {
+        body,
+        tag: "easy-chat-" + row.id
+      });
+    } catch (error) {
+      console.warn(error);
     }
-
-    payload.recipient_id = currentDM;
-  } else {
-    payload.recipient_id = null;
   }
-
-  const { error } = await db
-    .from("messages")
-    .insert(payload);
-
-  if (error) {
-    notify("Pesan gagal dikirim: " + error.message);
-    return;
-  }
-
-  input.value = "";
-
-  await loadMessages();
 }
 
-function subscribeMessages() {
-  if (messageChannel) {
-    db.removeChannel(messageChannel);
+/* REALTIME */
+function subscribe() {
+  if (channel) {
+    db.removeChannel(channel);
   }
 
-  messageChannel = db
-    .channel("easy-chat-messages-" + Date.now())
+  channel = db
+    .channel("easy-chat-live")
+
     .on(
       "postgres_changes",
       {
-        event: "*",
+        event: "INSERT",
         schema: "public",
         table: "messages"
       },
-      async payload => {
-        if (
-          payload.eventType === "INSERT" &&
-          payload.new.user_id !== currentUser.id
-        ) {
-          if (
-            payload.new.recipient_id === currentUser.id ||
-            payload.new.recipient_id === null
-          ) {
-            notify("Pesan baru masuk.");
-          }
-        }
-
-        await loadMessages();
+      payload => {
+        notifyIncoming(payload.new);
+        loadMessages();
       }
     )
-    .subscribe();
-}
 
-function subscribeProfile() {
-  if (profileChannel) {
-    db.removeChannel(profileChannel);
-  }
+    .on(
+      "postgres_changes",
+      {
+        event: "UPDATE",
+        schema: "public",
+        table: "messages"
+      },
+      () => loadMessages()
+    )
 
-  profileChannel = db
-    .channel("my-profile-" + currentUser.id)
     .on(
       "postgres_changes",
       {
         event: "UPDATE",
         schema: "public",
         table: "profiles",
-        filter: "id=eq." + currentUser.id
+        filter: `id=eq.${user.id}`
       },
-      payload => {
-        const updated = payload.new;
-
-        if (updated.is_banned) {
-          showBanned(updated.ban_reason);
-          notify("Akun kamu telah dibanned.");
-        } else {
-          notify("Profil akun diperbarui.");
-        }
+      async () => {
+        await checkBan();
       }
     )
-    .subscribe();
+
+    .subscribe(status => {
+      $("connection").textContent =
+        status === "SUBSCRIBED"
+          ? "Online"
+          : "Connecting";
+    });
 }
 
-async function openPublicChat() {
-  currentRoom = "public";
-  currentDM = null;
+/* KIRIM PESAN */
+$("composer").onsubmit = async event => {
+  event.preventDefault();
 
-  $("roomTitle").textContent = "Chat Publik";
-  $("roomSubtitle").textContent = "Ruang obrolan umum";
+  const body = $("messageInput").value.trim();
 
-  $("publicBtn").classList.add("active");
-  $("dmBtn").classList.remove("active");
-  $("adminBtn").classList.remove("active");
+  if (!body || !user) return;
 
-  $("adminPanel").classList.add("hidden");
-  $("chatPanel").classList.remove("hidden");
-  $("composer").classList.remove("hidden");
-  $("emojiRow").classList.remove("hidden");
-
-  await loadMessages();
-}
-
-async function openDM() {
-  const target = prompt(
-    "Masukkan UID pengguna yang ingin kamu chat:"
-  );
-
-  if (!target) return;
-
-  const uid = target.trim();
-
-  if (uid === currentUser.id) {
-    notify("Kamu tidak bisa DM diri sendiri.");
-    return;
-  }
-
-  const { data, error } = await db
+  const {
+    data: ban
+  } = await db
     .from("profiles")
-    .select("id,display_name")
-    .eq("id", uid)
-    .maybeSingle();
+    .select("is_banned")
+    .eq("id", user.id)
+    .single();
 
-  if (error || !data) {
-    notify("Pengguna tidak ditemukan.");
+  if (ban?.is_banned) {
+    await checkBan();
     return;
   }
 
-  currentRoom = "dm";
-  currentDM = data.id;
+  const row = {
+    user_id: user.id,
+    body
+  };
 
-  $("roomTitle").textContent =
-    "DM: " + data.display_name;
+  if (activePeer) {
+    row.recipient_id = activePeer;
+  }
 
-  $("roomSubtitle").textContent =
-    "Pesan pribadi";
+  const {
+    error
+  } = await db
+    .from("messages")
+    .insert(row);
 
-  $("publicBtn").classList.remove("active");
-  $("dmBtn").classList.add("active");
+  if (error) {
+    toast(error.message);
+  } else {
+    $("messageInput").value = "";
+  }
+};
 
-  $("adminPanel").classList.add("hidden");
-  $("chatPanel").classList.remove("hidden");
-  $("composer").classList.remove("hidden");
-  $("emojiRow").classList.remove("hidden");
+/* EMOJI */
+$("emojiPicker").innerHTML = emojis
+  .map(emoji =>
+    `<button type="button">${emoji}</button>`
+  )
+  .join("");
 
-  await loadMessages();
+$("emojiBtn").onclick = () => {
+  $("emojiPicker").classList.toggle("hidden");
+};
+
+$("emojiPicker").onclick = event => {
+  if (event.target.tagName === "BUTTON") {
+    $("messageInput").value +=
+      event.target.textContent;
+
+    $("messageInput").focus();
+  }
+};
+
+document.addEventListener("click", event => {
+  if (
+    !event.target.closest("#emojiPicker") &&
+    !event.target.closest("#emojiBtn")
+  ) {
+    $("emojiPicker").classList.add("hidden");
+  }
+});
+
+/* PROFIL */
+function openProfile() {
+  $("profileName").value =
+    profile.display_name || "";
+
+  $("profileBio").value =
+    profile.bio || "";
+
+  $("profileMessage").textContent = "";
+
+  $("profileDialog").showModal();
 }
 
-async function openAdminPanel() {
-  if (!isStaff()) {
-    notify("Kamu tidak memiliki akses admin.");
+$("profileBtn").onclick = openProfile;
+$("editProfileBtn").onclick = openProfile;
+
+document.querySelectorAll("[data-close]")
+  .forEach(button => {
+    button.onclick = () =>
+      $("profileDialog").close();
+  });
+
+$("profileForm").onsubmit = async event => {
+  event.preventDefault();
+
+  const {
+    error
+  } = await db.rpc("update_my_profile", {
+    p_display_name: $("profileName").value.trim(),
+    p_bio: $("profileBio").value.trim()
+  });
+
+  if (error) {
+    $("profileMessage").textContent =
+      error.message;
     return;
   }
 
-  $("adminPanel").classList.remove("hidden");
-  $("chatPanel").classList.add("hidden");
-  $("composer").classList.add("hidden");
-  $("emojiRow").classList.add("hidden");
+  await loadProfile();
 
-  $("adminBtn").classList.add("active");
-  $("publicBtn").classList.remove("active");
-  $("dmBtn").classList.remove("active");
-}
+  $("sideName").textContent =
+    profile.display_name;
 
-async function searchUsers() {
-  if (!isStaff()) return;
+  $("profileDialog").close();
 
-  const term = $("userSearch").value.trim();
+  toast("Profil diperbarui");
+};
 
-  if (!term) {
-    notify("Masukkan nama atau UID.");
-    return;
-  }
+/* PANEL ADMIN */
+$("adminBtn").onclick = async () => {
+  await loadAdmin();
+  $("adminDialog").showModal();
+};
 
-  let query = db
+document.querySelector("[data-admin-close]")
+  .onclick = () => {
+    $("adminDialog").close();
+  };
+
+async function loadAdmin() {
+  if (!staff()) return;
+
+  const {
+    data,
+    error
+  } = await db
     .from("profiles")
     .select(`
       id,
@@ -484,403 +871,238 @@ async function searchUsers() {
       role,
       is_verified,
       verified_color,
-      is_banned,
-      ban_reason
+      is_banned
     `)
-    .limit(30);
-
-  if (
-    /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(term)
-  ) {
-    query = query.eq("id", term);
-  } else {
-    query = query.ilike("display_name", "%" + term + "%");
-  }
-
-  const { data, error } = await query;
+    .order("display_name");
 
   if (error) {
-    notify("Pencarian gagal: " + error.message);
+    $("adminNotice").textContent =
+      error.message;
     return;
   }
 
-  const results = $("adminResults");
+  $("adminRows").innerHTML = (data || [])
+    .map(person => `
+      <tr>
 
-  results.innerHTML = "";
+        <td>
+          <b>${esc(person.display_name)}</b>
+          <br>
+          <small class="muted">
+            ${esc(person.id.slice(0, 8))}…
+          </small>
+        </td>
 
-  if (!data.length) {
-    results.textContent = "Pengguna tidak ditemukan.";
-    return;
-  }
+        <td>
+          <select data-role="${person.id}">
+            <option ${person.role === "member" ? "selected" : ""}>member</option>
+            <option ${person.role === "moderator" ? "selected" : ""}>moderator</option>
+            <option ${person.role === "admin" ? "selected" : ""}>admin</option>
+          </select>
+        </td>
 
-  data.forEach(user => {
-    const card = document.createElement("div");
+        <td>
+          <select data-verified="${person.id}">
+            <option value="off">Off</option>
+            <option value="blue">Biru</option>
+            <option value="red">Merah</option>
+            <option value="green">Hijau</option>
+            <option value="gold">Emas</option>
+            <option value="purple">Ungu</option>
+            <option value="cyan">Cyan</option>
+          </select>
+        </td>
 
-    card.className = "admin-card";
+        <td>
+          ${person.is_banned ? "⛔ Ban" : "Aktif"}
+        </td>
 
-    const canManageRole =
-      myProfile.role === "owner" ||
-      myProfile.role === "admin";
-
-    const roleOptions = [
-      "member",
-      "moderator",
-      "admin",
-      "owner"
-    ];
-
-    card.innerHTML = `
-      <strong>${escapeHTML(user.display_name)}</strong>
-      ${verifiedBadge(user)}
-
-      <p class="muted" style="margin-top:7px">
-        UID: ${escapeHTML(user.id)}
-      </p>
-
-      <p class="muted">
-        Role: ${escapeHTML(roleName(user.role))}
-      </p>
-
-      <p class="muted">
-        Status: ${user.is_banned ? "Banned" : "Aktif"}
-      </p>
-
-      <div class="admin-actions">
-        <button
-          class="success"
-          data-action="verify"
-          data-id="${user.id}">
-          ${user.is_verified ? "Cabut Verified" : "Beri Verified"}
-        </button>
-
-        <button
-          data-action="ban"
-          data-id="${user.id}">
-          ${user.is_banned ? "Unban" : "Ban"}
-        </button>
-
-        <button
-          data-action="dm"
-          data-id="${user.id}">
-          Buka DM
-        </button>
-      </div>
-
-      ${
-        canManageRole
-          ? `
-            <select data-role="${user.id}">
-              ${roleOptions.map(role => `
-                <option
-                  value="${role}"
-                  ${role === user.role ? "selected" : ""}>
-                  ${roleName(role)}
-                </option>
-              `).join("")}
-            </select>
-
-            <select data-color="${user.id}">
-              <option value="blue">Biru</option>
-              <option value="red">Merah</option>
-              <option value="green">Hijau</option>
-              <option value="gold">Emas</option>
-              <option value="purple">Ungu</option>
-              <option value="cyan">Cyan</option>
-            </select>
+        <td>
+          <div class="admin-actions">
+            <button
+              class="btn small"
+              data-save="${person.id}">
+              Simpan
+            </button>
 
             <button
-              data-action="save-role"
-              data-id="${user.id}">
-              Simpan Role
+              class="btn small danger"
+              data-ban="${person.id}"
+              data-state="${person.is_banned ? "1" : "0"}">
+              ${person.is_banned ? "Unban" : "Ban"}
             </button>
-          `
-          : ""
-      }
-    `;
+          </div>
+        </td>
 
-    results.appendChild(card);
-  });
+      </tr>
+    `)
+    .join("");
+
+  $("adminRows")
+    .querySelectorAll("[data-save]")
+    .forEach(button => {
+      button.onclick = async () => {
+        const id = button.dataset.save;
+
+        const role =
+          $(`[data-role="${id}"]`).value;
+
+        const verified =
+          $(`[data-verified="${id}"]`).value;
+
+        const {
+          error
+        } = await db.rpc("admin_update_profile", {
+          p_user_id: id,
+          p_role: role,
+          p_verified: verified !== "off",
+          p_verified_color:
+            verified === "off" ? "blue" : verified
+        });
+
+        $("adminNotice").textContent =
+          error
+            ? error.message
+            : "Perubahan disimpan.";
+
+        if (!error) await loadAdmin();
+      };
+    });
+
+  $("adminRows")
+    .querySelectorAll("[data-ban]")
+    .forEach(button => {
+      button.onclick = async () => {
+        const id = button.dataset.ban;
+
+        const ban =
+          button.dataset.state !== "1";
+
+        const reason = ban
+          ? prompt(
+              "Alasan ban:",
+              "Melanggar aturan chat"
+            ) || "Melanggar aturan chat"
+          : "";
+
+        if (
+          ban &&
+          !confirm("Ban akun ini sekarang?")
+        ) return;
+
+        const {
+          error
+        } = await db.rpc("admin_set_ban", {
+          p_user_id: id,
+          p_banned: ban,
+          p_reason: reason
+        });
+
+        $("adminNotice").textContent =
+          error
+            ? error.message
+            : ban
+              ? "Akun berhasil dibanned."
+              : "Akun berhasil di-unban.";
+
+        if (!error) await loadAdmin();
+      };
+    });
 }
 
-async function adminAction(action, userId, card) {
-  if (!isStaff()) return;
+/* TOMBOL KONTAK DAN NOTIFIKASI HP */
+const headActions =
+  document.querySelector(".head-actions");
 
-  if (userId === currentUser.id) {
-    notify("Aksi terhadap akun sendiri tidak diizinkan.");
-    return;
-  }
+if (headActions) {
+  const contactsBtn =
+    document.createElement("button");
 
-  const { data: target, error: targetError } = await db
-    .from("profiles")
-    .select("id,role,is_banned,is_verified")
-    .eq("id", userId)
-    .single();
+  contactsBtn.type = "button";
+  contactsBtn.id = "contactsToggle";
+  contactsBtn.className =
+    "btn secondary small mobile-only";
 
-  if (targetError || !target) {
-    notify("Data pengguna tidak ditemukan.");
-    return;
-  }
+  contactsBtn.textContent = "Kontak";
 
-  if (
-    target.role === "owner" &&
-    myProfile.role !== "owner"
-  ) {
-    notify("Hanya Owner yang dapat mengelola Owner.");
-    return;
-  }
+  headActions.prepend(contactsBtn);
 
-  if (action === "verify") {
-    const colorSelect = card.querySelector(
-      `[data-color="${userId}"]`
-    );
+  contactsBtn.onclick = () => {
+    sidePanel?.classList.add("mobile-open");
+    $("mobileShade").classList.add("show");
+  };
 
-    const color = colorSelect
-      ? colorSelect.value
-      : "blue";
+  const notifyBtn =
+    document.createElement("button");
 
-    const { error } = await db.rpc(
-      "admin_update_profile",
-      {
-        target_id: userId,
-        new_role: null,
-        new_verified: !target.is_verified,
-        new_color: color
-      }
-    );
+  notifyBtn.type = "button";
+  notifyBtn.id = "notifyEnable";
+  notifyBtn.className =
+    "btn secondary small";
 
-    if (error) {
-      notify("Gagal mengubah verified: " + error.message);
+  notifyBtn.textContent = "Aktifkan notif";
+
+  headActions.prepend(notifyBtn);
+
+  notifyBtn.onclick = async () => {
+    if (!("Notification" in window)) {
+      toast("Browser belum mendukung notifikasi.");
       return;
     }
 
-    notify("Status verified diperbarui.");
-    await searchUsers();
-  }
+    const permission =
+      await Notification.requestPermission();
 
-  if (action === "ban") {
-    let reason = "";
+    notifyBtn.textContent =
+      permission === "granted"
+        ? "Notif aktif"
+        : "Notif diblokir";
 
-    if (!target.is_banned) {
-      reason = prompt("Alasan ban pengguna:");
-
-      if (reason === null) return;
-    }
-
-    const { error } = await db.rpc(
-      "admin_set_ban",
-      {
-        target_id: userId,
-        should_ban: !target.is_banned,
-        reason_text: reason
-      }
+    toast(
+      permission === "granted"
+        ? "Notifikasi berhasil diaktifkan."
+        : "Izin notifikasi belum diberikan."
     );
-
-    if (error) {
-      notify("Gagal mengubah ban: " + error.message);
-      return;
-    }
-
-    notify(
-      target.is_banned
-        ? "Pengguna berhasil di-unban."
-        : "Pengguna berhasil dibanned."
-    );
-
-    await searchUsers();
-  }
-
-  if (action === "save-role") {
-    if (!isAdmin()) {
-      notify("Hanya Owner dan Admin yang dapat mengubah role.");
-      return;
-    }
-
-    const roleSelect = card.querySelector(
-      `[data-role="${userId}"]`
-    );
-
-    const newRole = roleSelect.value;
-
-    const { error } = await db.rpc(
-      "admin_update_profile",
-      {
-        target_id: userId,
-        new_role: newRole,
-        new_verified: null,
-        new_color: null
-      }
-    );
-
-    if (error) {
-      notify("Gagal mengubah role: " + error.message);
-      return;
-    }
-
-    notify("Role berhasil diperbarui.");
-    await searchUsers();
-  }
-
-  if (action === "dm") {
-    currentRoom = "dm";
-    currentDM = userId;
-
-    const { data } = await db
-      .from("profiles")
-      .select("display_name")
-      .eq("id", userId)
-      .single();
-
-    $("roomTitle").textContent =
-      "DM: " + (data?.display_name || "Pengguna");
-
-    $("roomSubtitle").textContent = "Pesan pribadi";
-
-    $("adminPanel").classList.add("hidden");
-    $("chatPanel").classList.remove("hidden");
-    $("composer").classList.remove("hidden");
-    $("emojiRow").classList.remove("hidden");
-
-    await loadMessages();
-  }
+  };
 }
 
-$("adminResults").addEventListener("click", event => {
-  const button = event.target.closest("button[data-action]");
+/* SHADE MOBILE */
+const shade = document.createElement("button");
 
-  if (!button) return;
+shade.type = "button";
+shade.id = "mobileShade";
 
-  const action = button.dataset.action;
-  const userId = button.dataset.id;
-  const card = button.closest(".admin-card");
+shade.setAttribute(
+  "aria-label",
+  "Tutup daftar kontak"
+);
 
-  adminAction(action, userId, card);
-});
+document.body.appendChild(shade);
 
-async function login() {
-  const email = $("email").value.trim();
-  const password = $("password").value;
+shade.addEventListener(
+  "click",
+  closeMobileContacts
+);
 
-  if (!email || !password) {
-    $("authStatus").textContent =
-      "Email dan password wajib diisi.";
-    return;
-  }
+/* CEK SESSION SUPABASE */
+if (!configured) {
+  $("connection").textContent = "Setup required";
 
-  $("authStatus").textContent = "Sedang masuk...";
+  $("authMessage").textContent =
+    "Konfigurasi Supabase diperlukan.";
 
-  const { error } = await db.auth.signInWithPassword({
-    email,
-    password
-  });
-
-  if (error) {
-    $("authStatus").textContent = error.message;
-  }
-}
-
-async function register() {
-  const email = $("email").value.trim();
-  const password = $("password").value;
-
-  if (!email || !password) {
-    $("authStatus").textContent =
-      "Email dan password wajib diisi.";
-    return;
-  }
-
-  if (password.length < 6) {
-    $("authStatus").textContent =
-      "Password minimal 6 karakter.";
-    return;
-  }
-
-  const name = prompt("Masukkan nama tampilan:");
-
-  if (!name || !name.trim()) return;
-
-  $("authStatus").textContent = "Membuat akun...";
-
-  const { error } = await db.auth.signUp({
-    email,
-    password,
-    options: {
-      data: {
-        display_name: name.trim()
-      }
+} else {
+  db.auth.getSession().then(({ data }) => {
+    if (data.session) {
+      start(data.session.user);
     }
   });
 
-  if (error) {
-    $("authStatus").textContent = error.message;
-    return;
-  }
-
-  $("authStatus").textContent =
-    "Pendaftaran berhasil. Jika konfirmasi email dimatikan di Supabase, silakan masuk.";
+  db.auth.onAuthStateChange((_event, session) => {
+    if (session?.user && !user) {
+      start(session.user);
+    } else if (!session && user) {
+      stop();
+    }
+  });
 }
-
-async function logout() {
-  await db.auth.signOut();
-  location.reload();
-}
-
-async function startApp(user) {
-  currentUser = user;
-
-  try {
-    const allowed = await loadProfile();
-
-    if (!allowed) return;
-
-    $("authPage").classList.add("hidden");
-    $("appPage").classList.remove("hidden");
-
-    await openPublicChat();
-
-    subscribeMessages();
-    subscribeProfile();
-
-    banTimer = setInterval(checkBanStatus, 10000);
-  } catch (error) {
-    console.error(error);
-    $("authStatus").textContent =
-      "Profil gagal dimuat: " + error.message;
-  }
-}
-
-$("loginBtn").addEventListener("click", login);
-$("registerBtn").addEventListener("click", register);
-$("logoutBtn").addEventListener("click", logout);
-$("bannedLogout").addEventListener("click", logout);
-
-$("composer").addEventListener("submit", sendMessage);
-
-$("publicBtn").addEventListener("click", openPublicChat);
-$("dmBtn").addEventListener("click", openDM);
-$("newDmBtn").addEventListener("click", openDM);
-
-$("adminBtn").addEventListener("click", openAdminPanel);
-$("searchBtn").addEventListener("click", searchUsers);
-
-$("emojiRow").addEventListener("click", event => {
-  const button = event.target.closest(".emoji-btn");
-
-  if (!button) return;
-
-  const input = $("messageInput");
-
-  input.value += button.textContent;
-  input.focus();
-});
-
-db.auth.getSession().then(({ data }) => {
-  if (data.session?.user) {
-    startApp(data.session.user);
-  }
-});
-
-db.auth.onAuthStateChange((event, session) => {
-  if (event === "SIGNED_IN" && session?.user) {
-    startApp(session.user);
-  }
-});
